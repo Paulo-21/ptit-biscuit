@@ -886,3 +886,155 @@ fn quiescence(
     }
     Some(best)
 }
+
+/* =====================================================================
+ * PVS (Principal Variation Search) fail-soft + TT.
+ * Remplace MTD-f : une seule recherche par itération, fenêtre pleine
+ * sur le premier coup, fenêtre nulle sur les suivants (re-recherche si
+ * le coup bat alpha). Les nœuds PV ne prennent pas de coupure TT, ce qui
+ * garde une ligne principale cohérente.
+ * =================================================================== */
+/// Score d'un appel récursif, ou abandon immédiat si le temps est écoulé.
+macro_rules! or_abort {
+    ($e:expr) => {
+        match $e.0 {
+            Some(v) => v,
+            None => return (None, 0),
+        }
+    };
+}
+
+pub fn pvs(
+    game: &mut Game,
+    depth: u8,
+    mut alpha: i32,
+    beta: i32,
+    ply: u8,
+    tool: &mut SearchTools,
+    nb_node: &mut u64,
+) -> (Option<i32>, u64) {
+    if tool.timeover.load(Ordering::Relaxed) {
+        return (None, 0);
+    }
+    if depth == 0 {
+        return (quiescence(game, alpha, beta, tool, nb_node, 0), 0);
+    }
+    *nb_node += 1;
+    let pv_node = beta - alpha > 1;
+    let alpha_orig = alpha;
+    let mut hash_move = 0u64;
+    let tt_entry = *tool.tt.get(game.hash);
+    if tt_entry.hash == game.hash {
+        if !pv_node && tt_entry.depth >= depth {
+            match tt_entry.node_type {
+                NodeType::PV => return (Some(tt_entry.eval), tt_entry.bestmove),
+                NodeType::CUT if tt_entry.eval >= beta => {
+                    return (Some(tt_entry.eval), tt_entry.bestmove);
+                }
+                NodeType::ALL if tt_entry.eval <= alpha => return (Some(tt_entry.eval), 0),
+                _ => {}
+            }
+        }
+        hash_move = tt_entry.bestmove;
+    }
+
+    let (moves, n, legal) = ordered_moves(game, hash_move, true);
+    if legal == 0 {
+        return (Some(eval(game, 0)), 0); // mat ou pat
+    }
+
+    let mut best = -INF;
+    let mut best_move = 0u64;
+    for (i, &m) in moves[..n].iter().enumerate() {
+        let mut child = play(game, m);
+        let score = if i == 0 {
+            -or_abort!(pvs(&mut child, depth - 1, -beta, -alpha, ply + 1, tool, nb_node))
+        } else {
+            let s = -or_abort!(pvs(&mut child, depth - 1, -alpha - 1, -alpha, ply + 1, tool, nb_node));
+            if s > alpha && s < beta {
+                -or_abort!(pvs(&mut child, depth - 1, -beta, -alpha, ply + 1, tool, nb_node))
+            } else {
+                s
+            }
+        };
+        if score > best {
+            best = score;
+            best_move = m;
+            if score > alpha {
+                alpha = score;
+                if ply == 0 {
+                    tool.root_best = m;
+                }
+                if alpha >= beta {
+                    break;
+                }
+            }
+        }
+    }
+
+    let node_t = if best <= alpha_orig {
+        NodeType::ALL
+    } else if best >= beta {
+        NodeType::CUT
+    } else {
+        NodeType::PV
+    };
+    let stored_move = if node_t == NodeType::ALL { hash_move } else { best_move };
+    tool.tt.set(game.hash, depth, best, stored_move, node_t);
+    (Some(best), best_move)
+}
+
+/// Itération à profondeur `depth` avec fenêtre d'aspiration autour de `prev`.
+/// La fenêtre s'élargit (×2) du côté où le score sort, jusqu'à la fenêtre pleine.
+pub fn aspiration(
+    game: &mut Game,
+    depth: u8,
+    prev: i32,
+    tool: &mut SearchTools,
+    nb_node: &mut u64,
+) -> (Option<i32>, u64) {
+    const DELTA0: i32 = 25;
+    if depth < 4 || prev.abs() > 900_000 {
+        return pvs(game, depth, -INF, INF, 0, tool, nb_node);
+    }
+    let mut delta = DELTA0;
+    let (mut alpha, mut beta) = (prev - delta, prev + delta);
+    loop {
+        let (s, m) = pvs(game, depth, alpha, beta, 0, tool, nb_node);
+        let Some(score) = s else { return (None, 0) };
+        if score <= alpha {
+            beta = (alpha + beta) / 2;
+            alpha = (score - delta).max(-INF);
+        } else if score >= beta {
+            beta = (score + delta).min(INF);
+        } else {
+            return (Some(score), m);
+        }
+        delta *= 2;
+        if delta > 1000 {
+            alpha = -INF;
+            beta = INF;
+        }
+    }
+}
+
+/// Ligne principale reconstruite depuis la TT (coups vérifiés légaux).
+pub fn extract_pv(game: &Game, tool: &mut SearchTools, max_len: usize) -> Vec<u64> {
+    let mut pv = Vec::new();
+    let mut g = *game;
+    let mut seen = Vec::new();
+    while pv.len() < max_len {
+        let e = *tool.tt.get(g.hash);
+        if e.hash != g.hash || e.bestmove == 0 || seen.contains(&g.hash) {
+            break;
+        }
+        let (moves, n, _) = ordered_moves(&mut g, 0, true);
+        if !moves[..n].contains(&e.bestmove) {
+            break;
+        }
+        seen.push(g.hash);
+        pv.push(e.bestmove);
+        g = play(&g, e.bestmove);
+    }
+    pv
+}

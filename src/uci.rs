@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub fn uci() {
     let mut game = Game::default();
-    let mut tt = TranspositionTable::with_memory(8 << 22);
+    let mut tt = TranspositionTable::with_memory(64 << 20); // 64 Mo
     /*let piece = 1<<40;
     _draw_bitboard(piece);
 
@@ -118,7 +118,8 @@ fn input_go(command: Vec<&str>, game: &Game, tt: &mut TranspositionTable) {
                 move_time = wtime / 25;
             }
             if game.nb_coups <= 6 && wtime > 0 {
-                move_time = 4000;
+                // ouverture : jusqu'à 4 s, mais jamais plus de 10 % de la pendule
+                move_time = move_time.max(4000.min(wtime / 10));
             }
         }
         false => {
@@ -134,7 +135,8 @@ fn input_go(command: Vec<&str>, game: &Game, tt: &mut TranspositionTable) {
                 move_time = btime / 25;
             }
             if game.nb_coups <= 6 && btime > 0 {
-                move_time = 4000;
+                // ouverture : jusqu'à 4 s, mais jamais plus de 10 % de la pendule
+                move_time = move_time.max(4000.min(btime / 10));
             }
         }
     }
@@ -172,7 +174,12 @@ fn compute(
     //let res = _compute_alpha_beta(game, depth );
     //let res = compute_pvs(game, depth , tt);
     //let res = _compute_pvs_iter(game, depth , tt);
-    let res = compute_mdt_f_iter(game, depth, move_time, tt);
+    // PTIT_MTDF=1 : ancienne recherche MTD-f (pour comparer)
+    let res = if std::env::var("PTIT_MTDF").is_ok() {
+        compute_mdt_f_iter(game, depth, move_time, tt)
+    } else {
+        compute_pvs_iter(game, depth, move_time, tt)
+    };
 
     eprintln!("Compute in : {} milli seconde", now.elapsed().as_millis());
     res
@@ -268,6 +275,7 @@ pub fn get_bitboard_from_fen(fen: Vec<&str>) -> Game {
     }
 
     game.hash = init_zobrist_key(&game);
+    crate::eval::pesto_refresh(&mut game);
     game
 }
 fn get_bitboard_from_startpos(command: Vec<&str>) -> Game {
@@ -542,8 +550,9 @@ fn compute_mdt_f_iter(
         }
         return res;
     } else {
+        let table = std::mem::replace(_tt1, TranspositionTable::with_capacity(1));
         let t1 = thread::spawn(move || {
-            let tt = TranspositionTable::with_memory(8 << 25);
+            let tt = table;
             let mut tool = SearchTools::new(tt, arc2);
             let mut nb_node: u64 = 0;
             /*let legal_move = get_legal_move(game.white_to_play, &game1);
@@ -582,12 +591,17 @@ fn compute_mdt_f_iter(
                 }
             }
             //res = convert_custum_move((bmove, Piece::QUEEN));
+            if bmove == 0 {
+                let (caps, quiets, c, q) = get_legal_moves_fast_c(&mut game1);
+                bmove = if c > 0 { caps[0].1 } else if q > 0 { quiets[0] } else { 0 };
+            }
             *lock2.write().unwrap() = convert_custum_move((bmove, Piece::NONE));
+            tool.tt
         });
 
         thread::sleep(Duration::from_millis(move_time as u64));
         arc.store(true, Ordering::Relaxed);
-        t1.join().unwrap();
+        *_tt1 = t1.join().unwrap();
         return *lock.read().unwrap();
     }
 }
@@ -651,4 +665,88 @@ fn uci_score(e: i32, root_ply: u16) -> String {
     } else {
         format!("cp {e}")
     }
+}
+
+/// Approfondissement itératif PVS + aspiration, avec gestion du temps :
+/// - limite souple (50 % du budget) : on ne lance pas une nouvelle itération
+///   après, elle n'aurait presque aucune chance de finir ;
+/// - limite dure (100 %) : on interrompt la recherche en cours et on garde
+///   le coup de la dernière itération complète.
+fn compute_pvs_iter(
+    game: &Game,
+    depth: u8,
+    move_time: i32,
+    tt: &mut TranspositionTable,
+) -> (u64, u64, Piece) {
+    let start = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let game1 = *game;
+    let soft = (move_time > 0).then(|| Duration::from_millis(move_time as u64 / 2));
+    let hard = (move_time > 0).then(|| Duration::from_millis(move_time as u64));
+
+    // TT persistante entre les coups : allouée une fois dans uci(), prêtée au thread
+    let table = std::mem::replace(tt, TranspositionTable::with_capacity(1));
+    let handle = thread::spawn(move || {
+        let mut tool = SearchTools::new(table, stop2);
+        let mut g = game1;
+        let (mut prev, mut bmove) = (0, 0u64);
+        let mut nodes: u64 = 0;
+        for d in 1..=depth {
+            tool.root_best = 0;
+            let (s, m) = aspiration(&mut g, d, prev, &mut tool, &mut nodes);
+            match s {
+                Some(e) if m != 0 => {
+                    prev = e;
+                    bmove = m;
+                }
+                _ => {
+                    // temps écoulé : un coup racine qui a battu alpha pendant
+                    // l'itération interrompue est meilleur que l'ancien coup
+                    if tool.root_best != 0 && tool.root_best != bmove {
+                        bmove = tool.root_best;
+                        println!("info string iteration {} interrompue, coup partiel {}", d, convert_custum_to_str(bmove));
+                    }
+                    break;
+                }
+            }
+            let elapsed = start.elapsed();
+            let pv: Vec<String> = extract_pv(&g, &mut tool, d as usize)
+                .into_iter()
+                .map(convert_custum_to_str)
+                .collect();
+            let ms = elapsed.as_millis().max(1);
+            println!(
+                "info depth {} score {} nodes {} time {} nps {} pv {}",
+                d,
+                uci_score(prev, g.nb_coups),
+                nodes,
+                ms,
+                nodes as u128 * 1000 / ms,
+                if pv.is_empty() { convert_custum_to_str(bmove) } else { pv.join(" ") }
+            );
+            if soft.is_some_and(|s| elapsed >= s) {
+                break;
+            }
+        }
+        if bmove == 0 {
+            // aucune itération terminée : premier coup légal
+            let (caps, quiets, c, q) = get_legal_moves_fast_c(&mut g);
+            bmove = if c > 0 { caps[0].1 } else if q > 0 { quiets[0] } else { 0 };
+        }
+        (bmove, tool.tt)
+    });
+
+    if let Some(hard) = hard {
+        while !handle.is_finished() {
+            if start.elapsed() >= hard {
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let (bmove, table) = handle.join().unwrap();
+    *tt = table;
+    convert_custum_move((bmove, Piece::NONE))
 }

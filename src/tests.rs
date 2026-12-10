@@ -16,6 +16,11 @@ fn fen(f: &str) -> Game {
 /// chaque nœud que le hash incrémental == hash recalculé.
 fn perft_c(game: &mut Game, depth: u8) -> u64 {
     assert_eq!(game.hash, init_zobrist_key(game), "hash incrémental faux");
+    let mut fresh = *game;
+    crate::eval::pesto_refresh(&mut fresh);
+    assert_eq!((game.mg, game.eg, game.phase), (fresh.mg, fresh.eg, fresh.phase), "PeSTO incrémental faux");
+    let ph = game.phase.min(24);
+    assert_eq!(crate::eval::pesto_eval(game), (game.mg * ph + game.eg * (24 - ph)) / 24);
     if depth == 0 {
         return 1;
     }

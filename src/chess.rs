@@ -1,3 +1,4 @@
+use crate::eval::{psq_add, psq_remove};
 use crate::zobrist::*;
 //use bitintr::{Blsr, Tzcnt};
 use crate::bmi_features::{Blsr, Tzcnt};
@@ -49,6 +50,10 @@ pub struct Game {
     pub wqueen_castle: bool,
     pub bking_castle: bool,
     pub bqueen_castle: bool,
+    /// PeSTO incrémental (vu des blancs) : milieu de jeu, finale, phase
+    pub mg: i32,
+    pub eg: i32,
+    pub phase: i32,
 }
 impl Game {
     pub fn occupied(&self) -> u64 {
@@ -106,6 +111,9 @@ impl Game {
             bqueen_castle: false,
             nb_coups: 0,
             hash: 0,
+            mg: 0,
+            eg: 0,
+            phase: 0,
         }
     }
 }
@@ -417,8 +425,12 @@ pub fn get_game_from_basicpos() -> Game {
         bqueen_castle: true,
         nb_coups: 0,
         hash: 0,
+        mg: 0,
+        eg: 0,
+        phase: 0,
     };
     game.hash = init_zobrist_key(&game);
+    crate::eval::pesto_refresh(&mut game);
     game
 }
 pub fn _draw_bitboard(bitboard: u64) {
@@ -1454,7 +1466,7 @@ pub fn gen_moves_into<const SCORE: bool>(
             while cand != 0 {
                 let from = cand.tzcnt();
                 let mut g = *game;
-                make_move((from, ep_sq, Piece::NONE), &mut g, true);
+                make_move_nohash((from, ep_sq, Piece::NONE), &mut g, true);
                 if !is_attacked(true, &g) {
                     score_capture[c_i] = (score_of::<SCORE>(1, 1), (from << 9) | (ep_sq << 1));
                     c_i += 1;
@@ -1828,7 +1840,7 @@ pub fn gen_moves_into<const SCORE: bool>(
             while cand != 0 {
                 let from = cand.tzcnt();
                 let mut g = *game;
-                make_move((from, ep_sq, Piece::NONE), &mut g, false);
+                make_move_nohash((from, ep_sq, Piece::NONE), &mut g, false);
                 if !is_attacked(false, &g) {
                     score_capture[c_i] = (score_of::<SCORE>(1, 1), (from << 9) | (ep_sq << 1));
                     c_i += 1;
@@ -2047,13 +2059,13 @@ fn castle_mask(game: &Game) -> u8 {
         | (game.bking_castle as u8) << 3
 }
 
-/// Exécute un coup et met à jour le hash Zobrist de façon incrémentale.
+/// Exécute un coup et met à jour le hash Zobrist et l'éval PeSTO de façon incrémentale.
 #[inline(always)]
 pub fn make_move(chessmove: (u64, u64, Piece), game: &mut Game, white: bool) -> i8 {
     make_move_impl::<true>(chessmove, game, white)
 }
 
-/// Variante sans hash, pour le perft.
+/// Variante sans hash ni éval, pour le perft et la génération de coups.
 #[inline(always)]
 pub fn make_move_nohash(chessmove: (u64, u64, Piece), game: &mut Game, white: bool) -> i8 {
     make_move_impl::<false>(chessmove, game, white)
@@ -2097,6 +2109,7 @@ fn make_move_impl<const HASH: bool>(chessmove: (u64, u64, Piece), game: &mut Gam
                 captured = CAPTURE_VALUE[i];
                 if HASH {
                     h ^= PIECE_SQUARE[them + i][sq_b as usize];
+                    psq_remove(game, them + i, sq_b);
                 }
                 break;
             }
@@ -2108,6 +2121,7 @@ fn make_move_impl<const HASH: bool>(chessmove: (u64, u64, Piece), game: &mut Gam
         captured = 1;
         if HASH {
             h ^= PIECE_SQUARE[them][victim_sq as usize];
+            psq_remove(game, them, victim_sq);
         }
     }
 
@@ -2127,6 +2141,8 @@ fn make_move_impl<const HASH: bool>(chessmove: (u64, u64, Piece), game: &mut Gam
     *piece_bb_mut(game, us + landing) |= b;
     if HASH {
         h ^= PIECE_SQUARE[us + moving][sq_a as usize] ^ PIECE_SQUARE[us + landing][sq_b as usize];
+        psq_remove(game, us + moving, sq_a);
+        psq_add(game, us + landing, sq_b);
     }
 
     if moving == 0 && sq_a.abs_diff(sq_b) == 16 {
@@ -2141,6 +2157,8 @@ fn make_move_impl<const HASH: bool>(chessmove: (u64, u64, Piece), game: &mut Gam
             *rook |= 1u64 << r_to;
             if HASH {
                 h ^= PIECE_SQUARE[us + 3][r_from as usize] ^ PIECE_SQUARE[us + 3][r_to as usize];
+                psq_remove(game, us + 3, r_from);
+                psq_add(game, us + 3, r_to);
             }
         }
         if white {
